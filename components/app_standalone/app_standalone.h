@@ -13,7 +13,12 @@ typedef enum {
     APP_SEQ_DONE,
     APP_SEQ_BUSY,       // the PM5 answered PM3_EOPABORTED: a client took over
     APP_SEQ_FAILED,     // no or bad reply
+    APP_SEQ_SIMULATING, // a simulation runs until the PM5 button ends it
 } app_seq_state_t;
+
+// Stored dump: MIFARE Classic 1K, in pieces of one emulator write (16 blocks)
+#define APP_STANDALONE_DUMP_CHUNK   256
+#define APP_STANDALONE_DUMP_PIECES  4
 
 // Response payload of APP_CMD_GET_SEQUENCE_STATUS
 typedef struct __attribute__((packed)) {
@@ -33,5 +38,7 @@ void app_standalone_on_reply(const uint8_t *data, uint16_t len);
 // ESP_ERR_INVALID_ARG: unknown id. ESP_ERR_INVALID_STATE: one is running.
 esp_err_t app_standalone_run(uint8_t id);
 void app_standalone_get_status(app_seq_status_t *out);
+// Stores piece idx of count of the dump in NVS; piece 0 replaces the old dump.
+esp_err_t app_standalone_dump_write(uint8_t idx, uint8_t count, const uint8_t *data, uint16_t len);
 
 #endif

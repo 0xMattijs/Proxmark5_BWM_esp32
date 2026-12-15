@@ -294,6 +294,7 @@ typedef enum {
     APP_CMD_SET_FORWARD_TAGGED                        ,    // Tag inbound forward data with its endpoint (APP_BROADCAST_DATA_FORWARD_FROM); payload uint8 0/1, 2 = tagged + local endpoint, response = applied. Cleared by a UART baud query/set (host link re-init) and on reboot
     APP_CMD_RUN_SEQUENCE                              ,    // Start standalone sequence; payload uint8 id; needs the local endpoint (SET_FORWARD_TAGGED 2)
     APP_CMD_GET_SEQUENCE_STATUS                       ,    // Standalone sequence status; response = app_seq_status_t
+    APP_CMD_DUMP_WRITE                                ,    // Store a piece of the standalone dump; payload idx(uint8) + count(uint8) + 256 bytes; piece 0 replaces the old dump
 
 } app_command_code_t;
 
