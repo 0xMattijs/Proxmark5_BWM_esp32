@@ -2029,6 +2029,20 @@ static void on_uart_cmd_complete(PacketType_t type, uint16_t cmd, uint8_t *p_dat
             break;
         }
 
+        case APP_CMD_DUMP_WRITE: {
+            if (length < 2) {
+                uart_cmd_error_report(cmd, ESP_ERR_INVALID_SIZE);
+                break;
+            }
+            esp_err_t err = app_standalone_dump_write(p_data[0], p_data[1], p_data + 2, length - 2);
+            if (err != ESP_OK) {
+                uart_cmd_error_report(cmd, err);
+                break;
+            }
+            app_uart_send_response(cmd, NULL, 0);
+            break;
+        }
+
         case APP_CMD_GET_SEQUENCE_STATUS: {
             app_seq_status_t st;
             app_standalone_get_status(&st);

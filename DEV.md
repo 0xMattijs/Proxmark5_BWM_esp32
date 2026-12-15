@@ -1422,7 +1422,7 @@ Value 2 turns on tagging plus the local endpoint (2) for standalone sequences: t
 
 | Direction | Format |
 |------|------|
-| Send | Payload = `uint8_t` sequence id (0 = ping the PM5 20 times) |
+| Send | Payload = `uint8_t` sequence id (0 = ping the PM5 20 times, 1 = load the stored MIFARE Classic 1K dump into emulator memory and simulate it) |
 | Response | (empty payload) |
 
 Needs the local endpoint (5002 = 2), else `CMD_ERROR` with `ESP_ERR_NOT_SUPPORTED`. An unknown id or a sequence already running is answered with `CMD_ERROR`. The sequence runs in the background; poll 5004.
@@ -1434,9 +1434,20 @@ Needs the local endpoint (5002 = 2), else `CMD_ERROR` with `ESP_ERR_NOT_SUPPORTE
 | Direction | Format |
 |------|------|
 | Send | (no payload) |
-| Response | Payload (5 bytes) = `uint8_t` state (0 idle, 1 running, 2 done, 3 stopped because a client was active, 4 failed) + `uint8_t` id + `uint8_t` commands sent + `uint8_t` replies ok + `int8_t` PM3 status of the last reply |
+| Response | Payload (5 bytes) = `uint8_t` state (0 idle, 1 running, 2 done, 3 stopped because a client was active, 4 failed, 5 simulating) + `uint8_t` id + `uint8_t` commands sent + `uint8_t` replies ok + `int8_t` PM3 status of the last reply |
 
 > **Source**: `components/app_standalone`
+
+#### 5005 - APP_CMD_DUMP_WRITE - Store a Dump for Sequence 1
+
+| Direction | Format |
+|------|------|
+| Send | Payload = `uint8_t` piece index + `uint8_t` piece count + piece data (256 bytes) |
+| Response | (empty payload) |
+
+A 1K dump is 4 pieces. Piece 0 erases the stored dump; the last piece marks it complete. Stored in NVS namespace `sa_dump`. A write error is answered with `CMD_ERROR`.
+
+> **Source**: `main/main.c`, `components/app_standalone`
 
 ### 9.6 TCP Server Commands (2200~)
 

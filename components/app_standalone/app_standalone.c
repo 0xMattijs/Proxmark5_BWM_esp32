@@ -3,6 +3,7 @@
 #include "freertos/task.h"
 #include "freertos/message_buffer.h"
 #include "esp_log.h"
+#include "nvs.h"
 #include "app_standalone.h"
 
 static const char *TAG = "app_standalone";
@@ -15,15 +16,25 @@ static const char *TAG = "app_standalone";
 #define NG_RSP_HDR          10
 #define NG_POST             2
 #define PM3_CMD_PING        0x0109
+#define PM3_CMD_MF_EML_MEMSET   0x0602
+#define PM3_CMD_MF_SIMULATE     0x0610
 #define PM3_SUCCESS         0
 #define PM3_EOPABORTED      (-5)    // the PM5 refused: a client is active
+
+#define MF_EML_CLEAR        0x01    // MFEMUL_MEMSET_CLEAR
+#define MF_SIM_FLAGS        0x0041  // FLAG_MF_1K | FLAG_INTERACTIVE (replies when it ends), UID from emulator memory
+#define MF_BLOCK            16
 
 #define SEQ_PING_COUNT      20
 #define SEQ_PING_LEN        32
 #define SEQ_PING_GAP_MS     100
 #define SEQ_REPLY_MS        1000
-#define SEQ_TASK_STACK      3072
+#define SEQ_TASK_STACK      4096
 #define SEQ_RX_BUF          1024
+#define SEQ_DATA_MAX        (5 + APP_STANDALONE_DUMP_CHUNK)   // mf_eml_memset_t + one piece
+#define SEQ_RSP_MAX         256
+
+#define DUMP_NS             "sa_dump"
 
 static app_standalone_send_fn s_send;
 static MessageBufferHandle_t s_rx;
@@ -44,8 +55,8 @@ static uint16_t get16(const uint8_t *p) {
 }
 
 static esp_err_t send_ng(uint16_t cmd, const uint8_t *data, uint16_t len) {
-    uint8_t frame[NG_CMD_HDR + SEQ_PING_LEN + NG_POST];
-    if (len > SEQ_PING_LEN) {
+    static uint8_t frame[NG_CMD_HDR + SEQ_DATA_MAX + NG_POST];   // seqTask only
+    if (len > SEQ_DATA_MAX) {
         return ESP_ERR_INVALID_SIZE;
     }
     put32(frame, NG_CMD_MAGIC);
@@ -56,16 +67,21 @@ static esp_err_t send_ng(uint16_t cmd, const uint8_t *data, uint16_t len) {
     return s_send(frame, NG_CMD_HDR + len + NG_POST);
 }
 
-// Waits for the reply to `cmd`. Returns its length, 0 on timeout; *status gets the PM3 status.
-static size_t wait_reply(uint16_t cmd, uint8_t *data, size_t max, int8_t *status) {
-    uint8_t buf[NG_RSP_HDR + SEQ_PING_LEN + NG_POST];
-    TickType_t until = xTaskGetTickCount() + pdMS_TO_TICKS(SEQ_REPLY_MS);
+// Waits for the reply to `cmd`, forever with timeout_ms 0. Returns its data length
+// (1 if empty), 0 on timeout; *status gets the PM3 status.
+static size_t wait_reply(uint16_t cmd, uint8_t *data, size_t max, int8_t *status, uint32_t timeout_ms) {
+    static uint8_t buf[NG_RSP_HDR + SEQ_RSP_MAX + NG_POST];   // seqTask only
+    TickType_t until = xTaskGetTickCount() + pdMS_TO_TICKS(timeout_ms);
     for (;;) {
-        TickType_t now = xTaskGetTickCount();
-        if ((int32_t)(until - now) <= 0) {
-            return 0;
+        TickType_t wait = portMAX_DELAY;
+        if (timeout_ms) {
+            TickType_t now = xTaskGetTickCount();
+            if ((int32_t)(until - now) <= 0) {
+                return 0;
+            }
+            wait = until - now;
         }
-        size_t n = xMessageBufferReceive(s_rx, buf, sizeof(buf), until - now);
+        size_t n = xMessageBufferReceive(s_rx, buf, sizeof(buf), wait);
         if (n < NG_RSP_HDR + NG_POST) {
             continue;   // timeout, or a frame too short to be a reply
         }
@@ -96,7 +112,7 @@ static void seq_ping(void) {
         }
         s_status.sent++;
         int8_t st = 0;
-        size_t n = wait_reply(PM3_CMD_PING, in, sizeof(in), &st);
+        size_t n = wait_reply(PM3_CMD_PING, in, sizeof(in), &st, SEQ_REPLY_MS);
         if (n == 0) {
             s_status.state = APP_SEQ_FAILED;
             return;
@@ -116,9 +132,83 @@ static void seq_ping(void) {
     s_status.state = APP_SEQ_DONE;
 }
 
+// Sends one command and checks its status. False stops the sequence.
+static bool step(uint16_t cmd, const uint8_t *data, uint16_t len, uint32_t timeout_ms) {
+    xMessageBufferReset(s_rx);
+    if (send_ng(cmd, data, len) != ESP_OK) {
+        s_status.state = APP_SEQ_FAILED;
+        return false;
+    }
+    s_status.sent++;
+    int8_t st = 0;
+    uint8_t in[8];
+    if (wait_reply(cmd, in, sizeof(in), &st, timeout_ms) == 0) {
+        s_status.state = APP_SEQ_FAILED;
+        return false;
+    }
+    s_status.last_status = st;
+    if (st == PM3_EOPABORTED) {
+        s_status.state = APP_SEQ_BUSY;
+        return false;
+    }
+    if (st != PM3_SUCCESS) {
+        s_status.state = APP_SEQ_FAILED;
+        return false;
+    }
+    s_status.ok++;
+    return true;
+}
+
+// Sequence 1: load the stored MIFARE Classic 1K dump into emulator memory and
+// simulate it until the PM5 button (or host data) ends the simulation.
+static void seq_dump_sim(void) {
+    nvs_handle_t h;
+    uint8_t count = 0;
+    if ((nvs_open(DUMP_NS, NVS_READONLY, &h) != ESP_OK) || (nvs_get_u8(h, "n", &count) != ESP_OK) ||
+            (count == 0) || (count > APP_STANDALONE_DUMP_PIECES)) {
+        ESP_LOGW(TAG, "no stored dump");
+        s_status.state = APP_SEQ_FAILED;
+        return;
+    }
+    static uint8_t req[SEQ_DATA_MAX];   // mf_eml_memset_t + data
+    for (uint8_t i = 0; i < count; i++) {
+        char key[4] = { 'c', (char)('0' + i / 10), (char)('0' + i % 10), 0 };
+        size_t len = APP_STANDALONE_DUMP_CHUNK;
+        if (nvs_get_blob(h, key, req + 5, &len) != ESP_OK || (len != APP_STANDALONE_DUMP_CHUNK)) {
+            nvs_close(h);
+            s_status.state = APP_SEQ_FAILED;
+            return;
+        }
+        uint16_t blockno = (uint16_t)(i * (APP_STANDALONE_DUMP_CHUNK / MF_BLOCK));
+        req[0] = blockno & 0xFF;
+        req[1] = blockno >> 8;
+        req[2] = APP_STANDALONE_DUMP_CHUNK / MF_BLOCK;
+        req[3] = MF_BLOCK;
+        req[4] = (i == 0) ? MF_EML_CLEAR : 0;
+        if (!step(PM3_CMD_MF_EML_MEMSET, req, 5 + APP_STANDALONE_DUMP_CHUNK, SEQ_REPLY_MS)) {
+            nvs_close(h);
+            return;
+        }
+    }
+    nvs_close(h);
+
+    uint8_t sim[16] = {0};   // mf_sim_t: flags, exitAfter, uid[10], atqa, sak
+    sim[0] = MF_SIM_FLAGS & 0xFF;
+    sim[1] = MF_SIM_FLAGS >> 8;
+    s_status.state = APP_SEQ_SIMULATING;
+    // The button or host data ends the simulation with PM3_EOPABORTED.
+    if (step(PM3_CMD_MF_SIMULATE, sim, sizeof(sim), 0) || (s_status.last_status == PM3_EOPABORTED)) {
+        s_status.state = APP_SEQ_DONE;
+    }
+}
+
 static void seq_task(void *arg) {
     (void)arg;
-    seq_ping();
+    if (s_status.id == 1) {
+        seq_dump_sim();
+    } else {
+        seq_ping();
+    }
     ESP_LOGI(TAG, "sequence %u: state %u, %u/%u ok", s_status.id, s_status.state, s_status.ok, s_status.sent);
     vTaskDelete(NULL);
 }
@@ -130,19 +220,19 @@ esp_err_t app_standalone_init(app_standalone_send_fn send) {
 }
 
 void app_standalone_on_reply(const uint8_t *data, uint16_t len) {
-    if ((s_rx == NULL) || (s_status.state != APP_SEQ_RUNNING)) {
+    if ((s_rx == NULL) || ((s_status.state != APP_SEQ_RUNNING) && (s_status.state != APP_SEQ_SIMULATING))) {
         return;
     }
-    if (xMessageBufferSend(s_rx, data, len, 0) != len) {
+    if ((len > NG_RSP_HDR + SEQ_RSP_MAX + NG_POST) || (xMessageBufferSend(s_rx, data, len, 0) != len)) {
         ESP_LOGW(TAG, "reply of %u B dropped", len);
     }
 }
 
 esp_err_t app_standalone_run(uint8_t id) {
-    if (id != 0) {
+    if (id > 1) {
         return ESP_ERR_INVALID_ARG;
     }
-    if ((s_rx == NULL) || (s_status.state == APP_SEQ_RUNNING)) {
+    if ((s_rx == NULL) || (s_status.state == APP_SEQ_RUNNING) || (s_status.state == APP_SEQ_SIMULATING)) {
         return ESP_ERR_INVALID_STATE;
     }
     memset((void *)&s_status, 0, sizeof(s_status));
@@ -157,4 +247,30 @@ esp_err_t app_standalone_run(uint8_t id) {
 
 void app_standalone_get_status(app_seq_status_t *out) {
     memcpy(out, (const void *)&s_status, sizeof(*out));
+}
+
+esp_err_t app_standalone_dump_write(uint8_t idx, uint8_t count, const uint8_t *data, uint16_t len) {
+    if ((count == 0) || (count > APP_STANDALONE_DUMP_PIECES) || (idx >= count) || (len != APP_STANDALONE_DUMP_CHUNK)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(DUMP_NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    char key[4] = { 'c', (char)('0' + idx / 10), (char)('0' + idx % 10), 0 };
+    if (idx == 0) {
+        err = nvs_erase_all(h);   // a new dump replaces the old one
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_blob(h, key, data, len);
+    }
+    if ((err == ESP_OK) && (idx == count - 1)) {
+        err = nvs_set_u8(h, "n", count);
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return err;
 }
