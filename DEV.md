@@ -1422,10 +1422,10 @@ Value 2 turns on tagging plus the local endpoint (2) for standalone sequences: t
 
 | Direction | Format |
 |------|------|
-| Send | Payload = `uint8_t` sequence id (0 = ping the PM5 20 times, 1 = load the stored MIFARE Classic 1K dump into emulator memory and simulate it) |
+| Send | Payload = `uint8_t` sequence id (0 = ping the PM5 20 times, 1 = load a stored MIFARE Classic 1K dump into emulator memory and simulate it) + optional `uint8_t` dump slot for sequence 1 (0..7; none = the active slot; `0xFF` = the active slot, then make the next stored slot active) |
 | Response | (empty payload) |
 
-Needs the local endpoint (5002 = 2), else `CMD_ERROR` with `ESP_ERR_NOT_SUPPORTED`. An unknown id or a sequence already running is answered with `CMD_ERROR`. The sequence runs in the background; poll 5004.
+Needs the local endpoint (5002 = 2), else `CMD_ERROR` with `ESP_ERR_NOT_SUPPORTED`. An unknown id or a sequence already running is answered with `CMD_ERROR`; an empty slot with `ESP_ERR_NOT_FOUND`. The sequence runs in the background; poll 5004.
 
 > **Source**: `main/main.c`, `components/app_standalone`
 
@@ -1438,14 +1438,37 @@ Needs the local endpoint (5002 = 2), else `CMD_ERROR` with `ESP_ERR_NOT_SUPPORTE
 
 > **Source**: `components/app_standalone`
 
-#### 5005 - APP_CMD_DUMP_WRITE - Store a Dump for Sequence 1
+#### 5005 - APP_CMD_DUMP_WRITE - Store a Dump in a Slot
 
 | Direction | Format |
 |------|------|
-| Send | Payload = `uint8_t` piece index + `uint8_t` piece count + piece data (256 bytes) |
+| Send | Payload = `uint8_t` slot (0..7) + `uint8_t` piece index + `uint8_t` piece count + piece data (256 bytes). Without the slot byte (258 bytes): slot 0 |
 | Response | (empty payload) |
 
-A 1K dump is 4 pieces. Piece 0 erases the stored dump; the last piece marks it complete. Stored in NVS namespace `sa_dump`. A write error is answered with `CMD_ERROR`.
+A 1K dump is 4 pieces. Piece 0 erases the slot; the last piece marks it complete. Stored in NVS namespace `sa_dump`. A write error is answered with `CMD_ERROR`.
+
+> **Source**: `main/main.c`, `components/app_standalone`
+
+#### 5006 - APP_CMD_DUMP_INFO - Stored Dumps
+
+| Direction | Format |
+|------|------|
+| Send | (no payload) |
+| Response | Payload (2 bytes) = `uint8_t` active slot (the next `0xFF` run) + `uint8_t` bitmap of stored slots |
+
+#### 5007 - APP_CMD_DUMP_SELECT - Make a Slot Active
+
+| Direction | Format |
+|------|------|
+| Send | Payload = `uint8_t` slot |
+| Response | Same as 5006. An empty slot is answered with `CMD_ERROR` (`ESP_ERR_NOT_FOUND`) |
+
+#### 5008 - APP_CMD_DUMP_ERASE - Erase a Slot
+
+| Direction | Format |
+|------|------|
+| Send | Payload = `uint8_t` slot |
+| Response | Same as 5006 |
 
 > **Source**: `main/main.c`, `components/app_standalone`
 
