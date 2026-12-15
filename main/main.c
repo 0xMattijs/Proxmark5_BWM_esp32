@@ -2017,7 +2017,7 @@ static void on_uart_cmd_complete(PacketType_t type, uint16_t cmd, uint8_t *p_dat
         }
 
         case APP_CMD_RUN_SEQUENCE: {
-            if (length != 1) {
+            if ((length != 1) && (length != 2)) {
                 uart_cmd_error_report(cmd, ESP_ERR_INVALID_SIZE);
                 break;
             }
@@ -2025,7 +2025,7 @@ static void on_uart_cmd_complete(PacketType_t type, uint16_t cmd, uint8_t *p_dat
                 uart_cmd_error_report(cmd, ESP_ERR_NOT_SUPPORTED);
                 break;
             }
-            esp_err_t err = app_standalone_run(p_data[0]);
+            esp_err_t err = app_standalone_run(p_data[0], (length == 2) ? p_data[1] : -1);
             if (err != ESP_OK) {
                 uart_cmd_error_report(cmd, err);
                 break;
@@ -2039,12 +2039,40 @@ static void on_uart_cmd_complete(PacketType_t type, uint16_t cmd, uint8_t *p_dat
                 uart_cmd_error_report(cmd, ESP_ERR_INVALID_SIZE);
                 break;
             }
-            esp_err_t err = app_standalone_dump_write(p_data[0], p_data[1], p_data + 2, length - 2);
+            esp_err_t err;
+            if (length == 3 + APP_STANDALONE_DUMP_CHUNK) {
+                err = app_standalone_dump_write(p_data[0], p_data[1], p_data[2], p_data + 3, length - 3);
+            } else {
+                err = app_standalone_dump_write(0, p_data[0], p_data[1], p_data + 2, length - 2);
+            }
             if (err != ESP_OK) {
                 uart_cmd_error_report(cmd, err);
                 break;
             }
             app_uart_send_response(cmd, NULL, 0);
+            break;
+        }
+
+        case APP_CMD_DUMP_INFO:
+        case APP_CMD_DUMP_SELECT:
+        case APP_CMD_DUMP_ERASE: {
+            esp_err_t err = ESP_OK;
+            if (cmd != APP_CMD_DUMP_INFO) {
+                if (length != 1) {
+                    uart_cmd_error_report(cmd, ESP_ERR_INVALID_SIZE);
+                    break;
+                }
+                err = (cmd == APP_CMD_DUMP_SELECT) ? app_standalone_dump_select(p_data[0]) : app_standalone_dump_erase(p_data[0]);
+            }
+            app_dump_info_t info;
+            if (err == ESP_OK) {
+                err = app_standalone_dump_info(&info);
+            }
+            if (err != ESP_OK) {
+                uart_cmd_error_report(cmd, err);
+                break;
+            }
+            app_uart_send_response(cmd, (uint8_t *)&info, sizeof(info));
             break;
         }
 

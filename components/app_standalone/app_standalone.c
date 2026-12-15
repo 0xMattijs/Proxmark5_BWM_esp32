@@ -42,6 +42,7 @@ static app_standalone_send_fn s_send;
 static MessageBufferHandle_t s_rx;
 static volatile app_seq_status_t s_status;
 static volatile bool s_cancel;
+static uint8_t s_slot;   // slot sequence 1 simulates
 
 static void put16(uint8_t *p, uint16_t v) {
     p[0] = v & 0xFF;
@@ -171,12 +172,49 @@ static bool step(uint16_t cmd, const uint8_t *data, uint16_t len, uint32_t timeo
     return true;
 }
 
+// NVS keys per slot: "<slot>n" piece count, "<slot>c<idx>" pieces; "act" the active slot.
+static void slot_key(char *key, uint8_t slot, char kind, uint8_t idx) {
+    key[0] = (char)('0' + slot);
+    key[1] = kind;
+    key[2] = (char)('0' + idx / 10);
+    key[3] = (char)('0' + idx % 10);
+    key[4] = 0;
+    if (kind == 'n') {
+        key[2] = 0;
+    }
+}
+
+static uint8_t stored_slots(nvs_handle_t h) {
+    uint8_t map = 0;
+    for (uint8_t s = 0; s < APP_STANDALONE_DUMP_SLOTS; s++) {
+        char key[6];
+        uint8_t n = 0;
+        slot_key(key, s, 'n', 0);
+        if ((nvs_get_u8(h, key, &n) == ESP_OK) && (n > 0)) {
+            map |= (uint8_t)(1u << s);
+        }
+    }
+    return map;
+}
+
+static uint8_t next_slot(uint8_t map, uint8_t from) {
+    for (uint8_t i = 1; i <= APP_STANDALONE_DUMP_SLOTS; i++) {
+        uint8_t s = (uint8_t)((from + i) % APP_STANDALONE_DUMP_SLOTS);
+        if (map & (1u << s)) {
+            return s;
+        }
+    }
+    return from;
+}
+
 // Sequence 1: load the stored MIFARE Classic 1K dump into emulator memory and
 // simulate it until the PM5 button (or host data) ends the simulation.
 static void seq_dump_sim(void) {
     nvs_handle_t h;
     uint8_t count = 0;
-    if ((nvs_open(DUMP_NS, NVS_READONLY, &h) != ESP_OK) || (nvs_get_u8(h, "n", &count) != ESP_OK) ||
+    char key[6];
+    slot_key(key, s_slot, 'n', 0);
+    if ((nvs_open(DUMP_NS, NVS_READONLY, &h) != ESP_OK) || (nvs_get_u8(h, key, &count) != ESP_OK) ||
             (count == 0) || (count > APP_STANDALONE_DUMP_PIECES)) {
         ESP_LOGW(TAG, "no stored dump");
         s_status.state = APP_SEQ_FAILED;
@@ -184,7 +222,7 @@ static void seq_dump_sim(void) {
     }
     static uint8_t req[SEQ_DATA_MAX];   // mf_eml_memset_t + data
     for (uint8_t i = 0; i < count; i++) {
-        char key[4] = { 'c', (char)('0' + i / 10), (char)('0' + i % 10), 0 };
+        slot_key(key, s_slot, 'c', i);
         size_t len = APP_STANDALONE_DUMP_CHUNK;
         if (nvs_get_blob(h, key, req + 5, &len) != ESP_OK || (len != APP_STANDALONE_DUMP_CHUNK)) {
             nvs_close(h);
@@ -241,12 +279,34 @@ void app_standalone_on_reply(const uint8_t *data, uint16_t len) {
     }
 }
 
-esp_err_t app_standalone_run(uint8_t id) {
+esp_err_t app_standalone_run(uint8_t id, int slot) {
     if (id > 1) {
         return ESP_ERR_INVALID_ARG;
     }
     if ((s_rx == NULL) || (s_status.state == APP_SEQ_RUNNING) || (s_status.state == APP_SEQ_SIMULATING)) {
         return ESP_ERR_INVALID_STATE;
+    }
+    if (id == 1) {
+        app_dump_info_t info;
+        esp_err_t err = app_standalone_dump_info(&info);
+        if (err != ESP_OK) {
+            return err;
+        }
+        if (slot == APP_STANDALONE_SLOT_NEXT) {
+            slot = info.active;
+            nvs_handle_t h;
+            if (nvs_open(DUMP_NS, NVS_READWRITE, &h) == ESP_OK) {
+                nvs_set_u8(h, "act", next_slot(info.stored, info.active));
+                nvs_commit(h);
+                nvs_close(h);
+            }
+        } else if (slot < 0) {
+            slot = info.active;
+        }
+        if ((slot >= APP_STANDALONE_DUMP_SLOTS) || !(info.stored & (1u << slot))) {
+            return ESP_ERR_NOT_FOUND;
+        }
+        s_slot = (uint8_t)slot;
     }
     memset((void *)&s_status, 0, sizeof(s_status));
     s_cancel = false;
@@ -269,8 +329,23 @@ void app_standalone_get_status(app_seq_status_t *out) {
     memcpy(out, (const void *)&s_status, sizeof(*out));
 }
 
-esp_err_t app_standalone_dump_write(uint8_t idx, uint8_t count, const uint8_t *data, uint16_t len) {
-    if ((count == 0) || (count > APP_STANDALONE_DUMP_PIECES) || (idx >= count) || (len != APP_STANDALONE_DUMP_CHUNK)) {
+static esp_err_t erase_slot(nvs_handle_t h, uint8_t slot) {
+    char key[6];
+    slot_key(key, slot, 'n', 0);
+    esp_err_t err = nvs_erase_key(h, key);
+    for (uint8_t i = 0; i < APP_STANDALONE_DUMP_PIECES; i++) {
+        slot_key(key, slot, 'c', i);
+        esp_err_t e = nvs_erase_key(h, key);
+        if ((e != ESP_OK) && (e != ESP_ERR_NVS_NOT_FOUND)) {
+            err = e;
+        }
+    }
+    return (err == ESP_ERR_NVS_NOT_FOUND) ? ESP_OK : err;
+}
+
+esp_err_t app_standalone_dump_write(uint8_t slot, uint8_t idx, uint8_t count, const uint8_t *data, uint16_t len) {
+    if ((slot >= APP_STANDALONE_DUMP_SLOTS) || (count == 0) || (count > APP_STANDALONE_DUMP_PIECES) || (idx >= count) ||
+            (len != APP_STANDALONE_DUMP_CHUNK)) {
         return ESP_ERR_INVALID_ARG;
     }
     nvs_handle_t h;
@@ -278,16 +353,75 @@ esp_err_t app_standalone_dump_write(uint8_t idx, uint8_t count, const uint8_t *d
     if (err != ESP_OK) {
         return err;
     }
-    char key[4] = { 'c', (char)('0' + idx / 10), (char)('0' + idx % 10), 0 };
+    char key[6];
     if (idx == 0) {
-        err = nvs_erase_all(h);   // a new dump replaces the old one
+        err = erase_slot(h, slot);   // a new dump replaces the slot's old one
     }
     if (err == ESP_OK) {
+        slot_key(key, slot, 'c', idx);
         err = nvs_set_blob(h, key, data, len);
     }
     if ((err == ESP_OK) && (idx == count - 1)) {
-        err = nvs_set_u8(h, "n", count);
+        slot_key(key, slot, 'n', 0);
+        err = nvs_set_u8(h, key, count);
     }
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return err;
+}
+
+esp_err_t app_standalone_dump_info(app_dump_info_t *info) {
+    memset(info, 0, sizeof(*info));
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(DUMP_NS, NVS_READONLY, &h);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        return ESP_OK;   // nothing stored yet
+    }
+    if (err != ESP_OK) {
+        return err;
+    }
+    info->stored = stored_slots(h);
+    if ((nvs_get_u8(h, "act", &info->active) != ESP_OK) || (info->active >= APP_STANDALONE_DUMP_SLOTS) ||
+            !(info->stored & (1u << info->active))) {
+        info->active = next_slot(info->stored, APP_STANDALONE_DUMP_SLOTS - 1);
+    }
+    nvs_close(h);
+    return ESP_OK;
+}
+
+esp_err_t app_standalone_dump_select(uint8_t slot) {
+    app_dump_info_t info;
+    esp_err_t err = app_standalone_dump_info(&info);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if ((slot >= APP_STANDALONE_DUMP_SLOTS) || !(info.stored & (1u << slot))) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    nvs_handle_t h;
+    err = nvs_open(DUMP_NS, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_u8(h, "act", slot);
+        if (err == ESP_OK) {
+            err = nvs_commit(h);
+        }
+        nvs_close(h);
+    }
+    return err;
+}
+
+esp_err_t app_standalone_dump_erase(uint8_t slot) {
+    if (slot >= APP_STANDALONE_DUMP_SLOTS) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(DUMP_NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = erase_slot(h, slot);
     if (err == ESP_OK) {
         err = nvs_commit(h);
     }
