@@ -1,6 +1,7 @@
 # BWM standalone: commands from the module to the PM5
 
-Status: proposal, 2026-12-15. Nothing here is implemented.
+Status: first step (a ping from the BWM) implemented and tested, 2026-12-15.
+See "What the first step showed" for where it differs from the plan below.
 
 ## Goal
 
@@ -46,9 +47,9 @@ BWM side:
 - A new engine task runs standalone sequences. To send a command, it builds
   an NG frame and sends it to the ARM as broadcast 8093 with endpoint 2.
 - The 5001 handler accepts endpoint 2. It hands the reply bytes to the engine
-  through a stream buffer instead of a radio, and acks as it does today.
-- Memory: about 3 KB of task stack plus a 2 KB stream buffer that the engine
-  drains as replies arrive. That's about 5 KB of the 20 KB low point.
+  through a message buffer instead of a radio, and acks as it does today.
+- Memory: a 1 KB message buffer, plus a 3 KB task stack only while a
+  sequence runs.
 
 ARM side:
 
@@ -79,11 +80,11 @@ A connected client takes priority over a standalone sequence.
 - The BWM doesn't start a sequence while `LINK_STATE` reports a BLE or Wi-Fi
   client.
 - The BWM can't see USB, but the ARM can. The ARM answers a `LOCAL` command
-  with `PM3_EBUSY`, without running it, if any client command arrived in the
-  last 10 s.
+  with `PM3_EOPABORTED`, without running it, if any client command arrived in
+  the last 10 s.
 - If a client command arrives during a sequence, the ARM runs it as usual. If
   a `LOCAL` command was running, `data_available()` stops it, as it would for
-  any host data. The engine's next step gets `PM3_EBUSY`, so the engine stops
+  any host data. The engine's next step gets `PM3_EOPABORTED`, so the engine stops
   the sequence and records why.
 
 ### 4. Starting a sequence
@@ -121,10 +122,44 @@ It works if all of these hold:
 
 - `pm5 bwm run 0` passes over USB, BLE and TCP.
 - A USB client command sent during the ping makes the next local step get
-  `PM3_EBUSY`.
+  `PM3_EOPABORTED`.
 - A current ARM paired with the new BWM, and the reverse, both keep working,
   with local mode off.
 - `pm5 bwm info` shows the heap cost.
+
+## What the first step showed
+
+Implemented on BWM branch `local-ep` (`components/app_standalone`) and
+proxmark3 branch `bwm-local-ep`. Sequence 0 sends 20 `CMD_PING`s, 100 ms
+apart, and checks each echo.
+
+Changes from the plan:
+
+- **No `PM3_EBUSY`.** pm3 has no such code; the ARM answers
+  `PM3_EOPABORTED` (-5) instead.
+- **`run` is asynchronous.** If the ARM waited inside `CMD_PM5_BWM_RUN` for
+  the result, it couldn't serve the BWM's commands meanwhile. So
+  `CMD_PM5_BWM_RUN` starts the sequence and returns, and the client polls its
+  status (5004) every 200 ms.
+- **`run` hands the device over.** The client sends its own setup commands
+  when it connects, so a plain 10 s rule refused the first pings. Starting a
+  sequence clears the client mark, status polls don't count, and any other
+  client command takes the device back.
+- **No `LINK_STATE` check yet.** An explicit `run` comes from a client, often
+  over BLE or TCP, so the BWM doesn't refuse it while a client is connected.
+  The check belongs with the autonomous triggers (button, autorun).
+
+Results, on a PM5 with the BWM's Wi-Fi off:
+
+| Case | Result |
+|---|---|
+| `pm5 bwm run` over USB, 3 runs | 20/20 pings each |
+| `pm5 bwm run` over BLE, 3 runs | 20/20 pings each |
+| USB `hw ping` during a BLE-started run | Stopped: "a client was active", 11/12 ok, last status -5 |
+| New ARM, BWM without local endpoint | `run` says the BWM has no sequences; BLE works |
+| Old ARM, new BWM | USB, BLE and `pm5 bwm info` work; `run` says the PM5 firmware is too old |
+
+Not tested: TCP (Wi-Fi was off), and the heap cost with Wi-Fi on.
 
 ## Alternatives considered
 
