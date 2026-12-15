@@ -713,6 +713,7 @@ static void on_uart_cmd_complete(PacketType_t type, uint16_t cmd, uint8_t *p_dat
         case APP_CMD_GET_SYS_UART_CMD_BAUD_RATE: {
             s_fwd_tagged = false;   // host (re)inits the link: it asks again if it wants tagging
             s_fwd_local = false;
+            app_standalone_cancel();
             uint32_t baud_rate = app_uart_get_baud_rate();
             app_uart_send_response(cmd, (uint8_t *)&baud_rate, sizeof(baud_rate));
             break;
@@ -727,6 +728,7 @@ static void on_uart_cmd_complete(PacketType_t type, uint16_t cmd, uint8_t *p_dat
         case APP_CMD_SET_SYS_UART_CMD_BAUD_RATE: {
             s_fwd_tagged = false;   // host (re)inits the link: it asks again if it wants tagging
             s_fwd_local = false;
+            app_standalone_cancel();
             if (length != sizeof(uint32_t)) {
                 uart_cmd_error_report(cmd, ESP_ERR_INVALID_SIZE);
                 break;
@@ -2006,6 +2008,9 @@ static void on_uart_cmd_complete(PacketType_t type, uint16_t cmd, uint8_t *p_dat
             }
             s_fwd_tagged = (p_data[0] != 0);
             s_fwd_local = (p_data[0] == 2);
+            if (!s_fwd_local) {
+                app_standalone_cancel();
+            }
             uint8_t applied = s_fwd_local ? 2 : (s_fwd_tagged ? 1 : 0);
             app_uart_send_response(cmd, &applied, sizeof(applied));
             break;

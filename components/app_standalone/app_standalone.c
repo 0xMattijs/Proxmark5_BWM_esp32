@@ -19,7 +19,7 @@ static const char *TAG = "app_standalone";
 #define PM3_CMD_MF_EML_MEMSET   0x0602
 #define PM3_CMD_MF_SIMULATE     0x0610
 #define PM3_SUCCESS         0
-#define PM3_EOPABORTED      (-5)    // the PM5 refused: a client is active
+#define PM3_EOPABORTED      (-5)    // the PM5 refused (a client is active), or the button ended a sim
 
 #define MF_EML_CLEAR        0x01    // MFEMUL_MEMSET_CLEAR
 #define MF_SIM_FLAGS        0x0041  // FLAG_MF_1K | FLAG_INTERACTIVE (replies when it ends), UID from emulator memory
@@ -29,6 +29,8 @@ static const char *TAG = "app_standalone";
 #define SEQ_PING_LEN        32
 #define SEQ_PING_GAP_MS     100
 #define SEQ_REPLY_MS        1000
+#define SEQ_MEMSET_MS       3000
+#define SEQ_CANCEL_POLL_MS  500
 #define SEQ_TASK_STACK      4096
 #define SEQ_RX_BUF          1024
 #define SEQ_DATA_MAX        (5 + APP_STANDALONE_DUMP_CHUNK)   // mf_eml_memset_t + one piece
@@ -39,6 +41,7 @@ static const char *TAG = "app_standalone";
 static app_standalone_send_fn s_send;
 static MessageBufferHandle_t s_rx;
 static volatile app_seq_status_t s_status;
+static volatile bool s_cancel;
 
 static void put16(uint8_t *p, uint16_t v) {
     p[0] = v & 0xFF;
@@ -73,13 +76,18 @@ static size_t wait_reply(uint16_t cmd, uint8_t *data, size_t max, int8_t *status
     static uint8_t buf[NG_RSP_HDR + SEQ_RSP_MAX + NG_POST];   // seqTask only
     TickType_t until = xTaskGetTickCount() + pdMS_TO_TICKS(timeout_ms);
     for (;;) {
-        TickType_t wait = portMAX_DELAY;
+        if (s_cancel) {
+            return 0;
+        }
+        TickType_t wait = pdMS_TO_TICKS(SEQ_CANCEL_POLL_MS);
         if (timeout_ms) {
             TickType_t now = xTaskGetTickCount();
             if ((int32_t)(until - now) <= 0) {
                 return 0;
             }
-            wait = until - now;
+            if ((TickType_t)(until - now) < wait) {
+                wait = until - now;
+            }
         }
         size_t n = xMessageBufferReceive(s_rx, buf, sizeof(buf), wait);
         if (n < NG_RSP_HDR + NG_POST) {
@@ -133,7 +141,7 @@ static void seq_ping(void) {
 }
 
 // Sends one command and checks its status. False stops the sequence.
-static bool step(uint16_t cmd, const uint8_t *data, uint16_t len, uint32_t timeout_ms) {
+static bool step(uint16_t cmd, const uint8_t *data, uint16_t len, uint32_t timeout_ms, size_t *rlen) {
     xMessageBufferReset(s_rx);
     if (send_ng(cmd, data, len) != ESP_OK) {
         s_status.state = APP_SEQ_FAILED;
@@ -142,7 +150,11 @@ static bool step(uint16_t cmd, const uint8_t *data, uint16_t len, uint32_t timeo
     s_status.sent++;
     int8_t st = 0;
     uint8_t in[8];
-    if (wait_reply(cmd, in, sizeof(in), &st, timeout_ms) == 0) {
+    size_t n = wait_reply(cmd, in, sizeof(in), &st, timeout_ms);
+    if (rlen) {
+        *rlen = n;
+    }
+    if (n == 0) {
         s_status.state = APP_SEQ_FAILED;
         return false;
     }
@@ -185,7 +197,7 @@ static void seq_dump_sim(void) {
         req[2] = APP_STANDALONE_DUMP_CHUNK / MF_BLOCK;
         req[3] = MF_BLOCK;
         req[4] = (i == 0) ? MF_EML_CLEAR : 0;
-        if (!step(PM3_CMD_MF_EML_MEMSET, req, 5 + APP_STANDALONE_DUMP_CHUNK, SEQ_REPLY_MS)) {
+        if (!step(PM3_CMD_MF_EML_MEMSET, req, 5 + APP_STANDALONE_DUMP_CHUNK, SEQ_MEMSET_MS, NULL)) {
             nvs_close(h);
             return;
         }
@@ -196,8 +208,9 @@ static void seq_dump_sim(void) {
     sim[0] = MF_SIM_FLAGS & 0xFF;
     sim[1] = MF_SIM_FLAGS >> 8;
     s_status.state = APP_SEQ_SIMULATING;
-    // The button or host data ends the simulation with PM3_EOPABORTED.
-    if (step(PM3_CMD_MF_SIMULATE, sim, sizeof(sim), 0) || (s_status.last_status == PM3_EOPABORTED)) {
+    // The button ends a running sim with PM3_EOPABORTED plus nonce data; a refusal has no data.
+    size_t rlen = 0;
+    if (step(PM3_CMD_MF_SIMULATE, sim, sizeof(sim), 0, &rlen) || ((s_status.last_status == PM3_EOPABORTED) && (rlen > 1))) {
         s_status.state = APP_SEQ_DONE;
     }
 }
@@ -236,6 +249,7 @@ esp_err_t app_standalone_run(uint8_t id) {
         return ESP_ERR_INVALID_STATE;
     }
     memset((void *)&s_status, 0, sizeof(s_status));
+    s_cancel = false;
     s_status.id = id;
     s_status.state = APP_SEQ_RUNNING;
     if (xTaskCreate(seq_task, "seqTask", SEQ_TASK_STACK, NULL, 5, NULL) != pdPASS) {
@@ -243,6 +257,12 @@ esp_err_t app_standalone_run(uint8_t id) {
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
+}
+
+void app_standalone_cancel(void) {
+    if ((s_status.state == APP_SEQ_RUNNING) || (s_status.state == APP_SEQ_SIMULATING)) {
+        s_cancel = true;
+    }
 }
 
 void app_standalone_get_status(app_seq_status_t *out) {

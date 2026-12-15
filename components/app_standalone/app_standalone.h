@@ -37,6 +37,8 @@ esp_err_t app_standalone_init(app_standalone_send_fn send);
 void app_standalone_on_reply(const uint8_t *data, uint16_t len);
 // ESP_ERR_INVALID_ARG: unknown id. ESP_ERR_INVALID_STATE: one is running.
 esp_err_t app_standalone_run(uint8_t id);
+// Ends a running sequence; the host link was reset.
+void app_standalone_cancel(void);
 void app_standalone_get_status(app_seq_status_t *out);
 // Stores piece idx of count of the dump in NVS; piece 0 replaces the old dump.
 esp_err_t app_standalone_dump_write(uint8_t idx, uint8_t count, const uint8_t *data, uint16_t len);
