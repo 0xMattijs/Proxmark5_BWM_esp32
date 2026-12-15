@@ -1414,7 +1414,29 @@ Acked like 5000, before the data goes out, but sent only to that endpoint. An un
 
 With it on, inbound data is broadcast as 8093 with its endpoint instead of 8089. Cleared on reboot and by `APP_CMD_GET/SET_SYS_UART_CMD_BAUD_RATE`.
 
+Value 2 turns on tagging plus the local endpoint (2) for standalone sequences: the module then sends its own pm3 commands to the host as 8093 with endpoint 2, and takes 5001 with endpoint 2 as their replies. Firmware without it answers 1. See `STANDALONE-DESIGN.md`.
+
 > **Source**: `main/main.c`
+
+#### 5003 - APP_CMD_RUN_SEQUENCE - Start a Standalone Sequence
+
+| Direction | Format |
+|------|------|
+| Send | Payload = `uint8_t` sequence id (0 = ping the PM5 20 times) |
+| Response | (empty payload) |
+
+Needs the local endpoint (5002 = 2), else `CMD_ERROR` with `ESP_ERR_NOT_SUPPORTED`. An unknown id or a sequence already running is answered with `CMD_ERROR`. The sequence runs in the background; poll 5004.
+
+> **Source**: `main/main.c`, `components/app_standalone`
+
+#### 5004 - APP_CMD_GET_SEQUENCE_STATUS - Standalone Sequence Status
+
+| Direction | Format |
+|------|------|
+| Send | (no payload) |
+| Response | Payload (5 bytes) = `uint8_t` state (0 idle, 1 running, 2 done, 3 stopped because a client was active, 4 failed) + `uint8_t` id + `uint8_t` commands sent + `uint8_t` replies ok + `int8_t` PM3 status of the last reply |
+
+> **Source**: `components/app_standalone`
 
 ### 9.6 TCP Server Commands (2200~)
 

@@ -30,6 +30,7 @@
 #include "app_ota_ops.h"
 #include "main_settings.h"
 #include "app_power.h"
+#include "app_standalone.h"
 
 
 // Casts pointer p to type t and dereferences it to return the value.
@@ -219,6 +220,15 @@ static void on_wifi_scan_result_report(wifi_scan_result_t *result, uint8_t count
 #define FWD_TO_WIFI     (1 << FWD_EP_WIFI)
 // Set by the host (APP_CMD_SET_FORWARD_TAGGED); read in the BLE and network tasks
 static volatile bool s_fwd_tagged = false;
+// The host asked for the local endpoint too (SET_FORWARD_TAGGED 2)
+static volatile bool s_fwd_local = false;
+
+static esp_err_t standalone_send(const uint8_t *frame, uint16_t len) {
+    if (!s_fwd_local) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return app_uart_send_broadcast_tagged(APP_BROADCAST_DATA_FORWARD_FROM, APP_STANDALONE_EP, frame, len);
+}
 
 static void forward_to_host(uint8_t ep, uint8_t *data, uint16_t length) {
     if (s_fwd_tagged) {
@@ -702,6 +712,7 @@ static void on_uart_cmd_complete(PacketType_t type, uint16_t cmd, uint8_t *p_dat
 
         case APP_CMD_GET_SYS_UART_CMD_BAUD_RATE: {
             s_fwd_tagged = false;   // host (re)inits the link: it asks again if it wants tagging
+            s_fwd_local = false;
             uint32_t baud_rate = app_uart_get_baud_rate();
             app_uart_send_response(cmd, (uint8_t *)&baud_rate, sizeof(baud_rate));
             break;
@@ -715,6 +726,7 @@ static void on_uart_cmd_complete(PacketType_t type, uint16_t cmd, uint8_t *p_dat
 
         case APP_CMD_SET_SYS_UART_CMD_BAUD_RATE: {
             s_fwd_tagged = false;   // host (re)inits the link: it asks again if it wants tagging
+            s_fwd_local = false;
             if (length != sizeof(uint32_t)) {
                 uart_cmd_error_report(cmd, ESP_ERR_INVALID_SIZE);
                 break;
@@ -1968,13 +1980,18 @@ static void on_uart_cmd_complete(PacketType_t type, uint16_t cmd, uint8_t *p_dat
         }
 
         case APP_CMD_SEND_FORWARD_DATA_TO: {
-            if ((length < 1) || (p_data[0] > FWD_EP_WIFI)) {
+            bool local = (length >= 1) && (p_data[0] == APP_STANDALONE_EP) && s_fwd_local;
+            if ((length < 1) || ((p_data[0] > FWD_EP_WIFI) && !local)) {
                 // the host's flow control takes this as the frame's answer
                 uart_cmd_error_report(cmd, ESP_ERR_INVALID_ARG);
                 break;
             }
             // Ack first, as for APP_CMD_SEND_FORWARD_DATA
             app_uart_send_response(cmd, NULL, 0);
+            if (local) {
+                app_standalone_on_reply(p_data + 1, length - 1);
+                break;
+            }
             esp_err_t err = tx_data_forward_from_uart((uint8_t)(1 << p_data[0]), p_data + 1, length - 1);
             if (err != ESP_OK) {
                 ESP_LOGW(TAG, "forward data (%u B) to ep %u not delivered: %s", (unsigned)(length - 1), p_data[0], esp_err_to_name(err));
@@ -1988,8 +2005,34 @@ static void on_uart_cmd_complete(PacketType_t type, uint16_t cmd, uint8_t *p_dat
                 break;
             }
             s_fwd_tagged = (p_data[0] != 0);
-            uint8_t applied = s_fwd_tagged ? 1 : 0;
+            s_fwd_local = (p_data[0] == 2);
+            uint8_t applied = s_fwd_local ? 2 : (s_fwd_tagged ? 1 : 0);
             app_uart_send_response(cmd, &applied, sizeof(applied));
+            break;
+        }
+
+        case APP_CMD_RUN_SEQUENCE: {
+            if (length != 1) {
+                uart_cmd_error_report(cmd, ESP_ERR_INVALID_SIZE);
+                break;
+            }
+            if (!s_fwd_local) {
+                uart_cmd_error_report(cmd, ESP_ERR_NOT_SUPPORTED);
+                break;
+            }
+            esp_err_t err = app_standalone_run(p_data[0]);
+            if (err != ESP_OK) {
+                uart_cmd_error_report(cmd, err);
+                break;
+            }
+            app_uart_send_response(cmd, NULL, 0);
+            break;
+        }
+
+        case APP_CMD_GET_SEQUENCE_STATUS: {
+            app_seq_status_t st;
+            app_standalone_get_status(&st);
+            app_uart_send_response(cmd, (const uint8_t *)&st, sizeof(st));
             break;
         }
 
@@ -4043,6 +4086,7 @@ void app_main(void) {
     // Initialize the UART port used for command TX/RX
     ESP_ERROR_CHECK(app_uart_init());
     ESP_ERROR_CHECK(app_uart_set_command_callback(on_uart_cmd_complete));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(app_standalone_init(standalone_send));
     ESP_ERROR_CHECK(app_uart_set_baudrate_change_callback(on_uart_cmd_baudrate_change));
 
     // Before the BLE stack starts, so its first advertising run already uses the
