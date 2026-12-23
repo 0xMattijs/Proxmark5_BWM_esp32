@@ -15,6 +15,7 @@
 static const char *TAG = "uart";
 static QueueHandle_t s_spp_common_uart_queue = NULL;
 static app_uart_command_callback_t s_uart_command_callback = NULL;
+static app_uart_idle_callback_t s_idle_callback = NULL;
 static app_uart_baudrate_change_callback_t s_baudrate_change_callback = NULL;
 static UartParserCtx_t s_ctx = { .state = STATE_IDLE };
 static TickType_t s_ticks_wait_event = portMAX_DELAY;
@@ -404,7 +405,9 @@ static void uart_rx_task(void *pvParameters) {
         // Design: when receiving but not complete, set timeout to packet receive timeout value
         // So if timeout occurs during reception, the packet being received is incomplete, must discard and reset state machine, wait for next packet
         // After completing reception, can set xQueueReceive timeout to portMAX_DELAY to wait for next event, avoid wasting CPU on unnecessary timeout checks
-        if (xQueueReceive(s_spp_common_uart_queue, (void *)&event, s_ticks_wait_event)) {
+        const TickType_t idle_wait = s_idle_callback ? s_idle_callback() : portMAX_DELAY;
+        const bool idle_first = (idle_wait < s_ticks_wait_event);
+        if (xQueueReceive(s_spp_common_uart_queue, (void *)&event, idle_first ? idle_wait : s_ticks_wait_event)) {
             switch (event.type) {
                 case UART_DATA: {
                     link_touch();
@@ -460,7 +463,7 @@ static void uart_rx_task(void *pvParameters) {
                 default:
                     break;
             }
-        } else {
+        } else if (idle_first == false) {
             // Receive event timeout, consider current packet incomplete, reset state machine
             if (s_ctx.state != STATE_IDLE) {
                 s_rx_err[APP_UART_RX_ERR_TIMEOUT]++;
@@ -540,6 +543,16 @@ esp_err_t app_uart_init(void)
  */
 esp_err_t app_uart_set_command_callback(app_uart_command_callback_t callback) {
     s_uart_command_callback = callback;
+    return ESP_OK;
+}
+
+/**
+ * @brief Set the callback the receive task runs before each wait for data
+ * 
+ * @param callback Returns the ticks until it must run again, portMAX_DELAY for never
+ */
+esp_err_t app_uart_set_idle_callback(app_uart_idle_callback_t callback) {
+    s_idle_callback = callback;
     return ESP_OK;
 }
 

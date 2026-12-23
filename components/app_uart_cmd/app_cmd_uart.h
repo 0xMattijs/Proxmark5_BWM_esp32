@@ -85,6 +85,7 @@ typedef struct {
 typedef void (*app_uart_command_callback_t)(PacketType_t type, uint16_t cmd, uint8_t *p_data, uint16_t length);
 // Baud rate change callback function definition
 typedef void (*app_uart_baudrate_change_callback_t)();
+typedef uint32_t (*app_uart_idle_callback_t)(void);
 
 // ================= Interface functions =================
 
@@ -98,6 +99,12 @@ esp_err_t app_uart_init(void);
  * @param callback Callback function pointer
  */
 esp_err_t app_uart_set_command_callback(app_uart_command_callback_t callback);
+
+/**
+ * @brief Set the callback the receive task runs before each wait for data
+ * @param callback Returns the ticks until it must run again, portMAX_DELAY for never
+ */
+esp_err_t app_uart_set_idle_callback(app_uart_idle_callback_t callback);
 
 /**
  * @brief Set baud rate change callback function
