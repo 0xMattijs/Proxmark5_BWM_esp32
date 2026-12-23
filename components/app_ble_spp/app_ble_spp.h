@@ -26,6 +26,7 @@ esp_err_t app_ble_start(void);
 esp_err_t app_ble_stop(void);
 
 esp_err_t app_ble_send(uint8_t *data, size_t length);
+uint32_t app_ble_send_poll(void);
 esp_err_t app_ble_set_rx_callback(app_ble_rx_callback_t callback);
 esp_err_t app_ble_set_link_callback(app_ble_link_callback_t callback);
 esp_err_t app_ble_set_busy_callback(app_ble_busy_callback_t callback);

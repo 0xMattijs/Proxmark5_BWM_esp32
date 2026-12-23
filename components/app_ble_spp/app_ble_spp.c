@@ -397,6 +397,8 @@ static int ble_spp_server_gap_event(struct ble_gap_event *event, void *arg);
 
 // Given on BLE_GAP_EVENT_NOTIFY_TX: a notification left the host, its buffer is free
 static SemaphoreHandle_t s_notify_tx_sem = NULL;
+// Bumped when a connection starts or ends
+static volatile uint32_t s_conn_gen = 0;
 
 
 /**
@@ -967,6 +969,7 @@ static int ble_spp_server_gap_event(struct ble_gap_event *event, void *arg) {
         if (event->connect.status == 0) {
             // NimBLE can report subscriptions before GAP CONNECT.
             s_ctx->conn_handle = event->connect.conn_handle;
+            s_conn_gen++;
 
             if (s_ctx->link_callback) {
                 s_ctx->link_callback(true);
@@ -1019,6 +1022,7 @@ static int ble_spp_server_gap_event(struct ble_gap_event *event, void *arg) {
         app_ble_set_busy(false);
         ble_spp_server_print_conn_desc(&event->disconnect.conn);
         s_ctx->conn_handle = BLE_HS_CONN_HANDLE_NONE;
+        s_conn_gen++;
         s_ctx->data_notify_enabled = false;
         s_ctx->battery_notify_enabled = false;
         if (s_ctx->link_callback) {
@@ -1485,8 +1489,35 @@ esp_err_t notify_at_retry(const void *buf, uint16_t len) {
     return ESP_OK;
 }
 
+// Small frames sent back to back are combined into one notification. A burst of
+// small notifications on an encrypted link gets it dropped with a MIC failure (0x3D).
+// The host reads a byte stream, so frame boundaries don't matter. Only the UART
+// task touches these, except s_conn_gen.
+static uint8_t s_tx_buf[CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU - 3];
+static size_t s_tx_len = 0;
+static TickType_t s_tx_t0 = 0;       // when the oldest held byte came in
+static TickType_t s_tx_last = 0;     // last notification
+static uint32_t s_tx_gen = 0;        // connection the held bytes belong to
+
+static esp_err_t tx_notify(const uint8_t *data, size_t len) {
+    esp_err_t err = notify_at_retry(data, (uint16_t)len);
+    s_tx_last = xTaskGetTickCount();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Notify failed: rc=%s len=%u", esp_err_to_name(err), (unsigned int)len);
+    }
+    return err;
+}
+
+static esp_err_t tx_flush(void) {
+    const size_t len = s_tx_len;
+    s_tx_len = 0;
+    return (len > 0) ? tx_notify(s_tx_buf, len) : ESP_OK;
+}
+
 /**
- * @brief Sends data to the BLE central device.
+ * @brief Sends data to the BLE central device. Call from the UART task only.
+ * Data that follows a recent notification may be held for up to one tick; the
+ * caller must run app_ble_send_poll() to get it out.
  * 
  * @param data Data buffer to send
  * @param length Length of data to send
@@ -1510,30 +1541,64 @@ esp_err_t app_ble_send(uint8_t *data, size_t length) {
 
     app_ble_link_activity();
 
-    // Packet segmentation loop
-    const uint16_t att_mtu = ble_att_mtu(conn_handle);
-    const size_t max_payload = (att_mtu > 3U) ? (size_t)(att_mtu - 3U) : 1U;
-    size_t offset = 0;
-    while (offset < length) {
-        // Each chunk is at most max_payload bytes; the final chunk may be smaller
-        const size_t chunk_len = ((length - offset) > max_payload) ? max_payload : (length - offset);
-        const uint8_t *chunk_data = data + offset;
-        // Send via notify_at_retry; on failure return immediately — retry logic is inside notify_at_retry
-        esp_err_t err = notify_at_retry(chunk_data, (uint16_t)chunk_len);
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "Notify failed: rc=%s offset=%u chunk=%u mtu=%u",
-                esp_err_to_name(err),
-                (unsigned int)offset,
-                (unsigned int)chunk_len,
-                (unsigned int)att_mtu);
-            return err;
-        }
-        // Chunk sent; continue to next chunk
-        offset += chunk_len;
+    if (s_tx_gen != s_conn_gen) {
+        s_tx_gen = s_conn_gen;
+        s_tx_len = 0;   // held for a connection that is gone
     }
 
-    ESP_LOGI(TAG, "Data sent to BLE central successfully");
-    return ESP_OK;
+    const uint16_t att_mtu = ble_att_mtu(conn_handle);
+    size_t max_payload = (att_mtu > 3U) ? (size_t)(att_mtu - 3U) : 1U;
+    if (max_payload > sizeof(s_tx_buf)) {
+        max_payload = sizeof(s_tx_buf);
+    }
+    // After a quiet spell nothing is worth waiting for: a lone reply goes out at once
+    const bool quiet = (s_tx_len == 0) && ((xTaskGetTickCount() - s_tx_last) >= 2);
+
+    size_t offset = 0;
+    while (offset < length) {
+        const size_t left = length - offset;
+        esp_err_t err = ESP_OK;
+        if ((s_tx_len == 0) && (left >= max_payload)) {
+            err = tx_notify(data + offset, max_payload);
+            offset += max_payload;
+        } else {
+            const size_t room = (s_tx_len < max_payload) ? (max_payload - s_tx_len) : 0;
+            const size_t n = (left < room) ? left : room;
+            if (s_tx_len == 0) {
+                s_tx_t0 = xTaskGetTickCount();
+            }
+            memcpy(s_tx_buf + s_tx_len, data + offset, n);
+            s_tx_len += n;
+            offset += n;
+            if (s_tx_len >= max_payload) {
+                err = tx_flush();
+            }
+        }
+        if (err != ESP_OK) {
+            return err;
+        }
+    }
+    return quiet ? tx_flush() : ESP_OK;
+}
+
+/**
+ * @brief Sends held data once it is due. Call from the UART task only.
+ * 
+ * @return uint32_t Ticks until the next call is needed, portMAX_DELAY if nothing is held
+ */
+uint32_t app_ble_send_poll(void) {
+    if (s_tx_len == 0) {
+        return portMAX_DELAY;
+    }
+    if (s_ctx == NULL || s_tx_gen != s_conn_gen || app_ble_get_active_conn_handle() == BLE_HS_CONN_HANDLE_NONE) {
+        s_tx_len = 0;
+        return portMAX_DELAY;
+    }
+    if ((xTaskGetTickCount() - s_tx_t0) == 0) {
+        return 1;
+    }
+    (void)tx_flush();
+    return portMAX_DELAY;
 }
 
 /**

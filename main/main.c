@@ -4133,6 +4133,7 @@ void app_main(void) {
     // Initialize the UART port used for command TX/RX
     ESP_ERROR_CHECK(app_uart_init());
     ESP_ERROR_CHECK(app_uart_set_command_callback(on_uart_cmd_complete));
+    ESP_ERROR_CHECK(app_uart_set_idle_callback(app_ble_send_poll));
     ESP_ERROR_CHECK_WITHOUT_ABORT(app_standalone_init(standalone_send));
     ESP_ERROR_CHECK(app_uart_set_baudrate_change_callback(on_uart_cmd_baudrate_change));
 
