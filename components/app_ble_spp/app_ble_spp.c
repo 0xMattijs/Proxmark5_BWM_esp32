@@ -1493,7 +1493,10 @@ esp_err_t notify_at_retry(const void *buf, uint16_t len) {
 // small notifications on an encrypted link gets it dropped with a MIC failure (0x3D).
 // The host reads a byte stream, so frame boundaries don't matter. Only the UART
 // task touches these, except s_conn_gen.
-static uint8_t s_tx_buf[CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU - 3];
+// Two full 251-byte link layer packets, less 4 bytes L2CAP and 3 bytes ATT header.
+// A 509-byte one leaves a 14-byte tail, and the drops came at that tail.
+#define BLE_TX_MAX_PAYLOAD (2 * 251 - 4 - 3)
+static uint8_t s_tx_buf[BLE_TX_MAX_PAYLOAD];
 static size_t s_tx_len = 0;
 static TickType_t s_tx_t0 = 0;       // when the oldest held byte came in
 static TickType_t s_tx_last = 0;     // last notification
